@@ -1,14 +1,12 @@
+// Extend by 1, 1, 2, 2 discs to cover six opponents with fewer dependent steps.
 macro_rules! adjacents {
-    ($start:expr, $mask: expr, $shift: ident, $n:expr) => {{
-        // find adjacent of start bits from mask
-        let mut result = $mask & $shift($start, $n);
-        // expand adjacents of start bits
-        result |= $mask & $shift(result, $n);
-        result |= $mask & $shift(result, $n);
-        result |= $mask & $shift(result, $n);
-        result |= $mask & $shift(result, $n);
-        result |= $mask & $shift(result, $n);
-        result
+    ($start:expr, $mask:expr, $shift:ident, $n:expr) => {{
+        let mut run = $mask & $shift($start, $n);
+        run |= $mask & $shift(run, $n);
+        let pairs = $mask & $shift($mask, $n);
+        run |= pairs & $shift(run, 2 * $n);
+        run |= pairs & $shift(run, 2 * $n);
+        run
     }};
 }
 
@@ -83,20 +81,8 @@ impl BitBoard {
         #[inline]
         const fn flip_bits_dir(black: u64, white: u64, pos: u64, shift: u32, mask: u64) -> u64 {
             let mask = white & mask; // apply mask to prevent overflow by edge of board
-
-            // Extend by 1, 1, 2, 2 discs to cover six opponents with fewer dependent steps.
-            macro_rules! expand {
-                ($shift:ident) => {{
-                    let mut run = mask & $shift(pos, shift);
-                    run |= mask & $shift(run, shift);
-                    let pairs = mask & $shift(mask, shift);
-                    run |= pairs & $shift(run, 2 * shift);
-                    run |= pairs & $shift(run, 2 * shift);
-                    run
-                }};
-            }
-            let left = expand!(shift_l);
-            let right = expand!(shift_r);
+            let left = adjacents!(pos, mask, shift_l, shift);
+            let right = adjacents!(pos, mask, shift_r, shift);
             // A run flips only when its far end is bounded by our own disc.
             let left = if shift_l(left, shift) & black != 0 {
                 left
