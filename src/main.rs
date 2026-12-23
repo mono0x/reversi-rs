@@ -30,7 +30,7 @@ impl Player for HumanPlayer {
             let mut buffer = String::new();
             io::stdin().read_line(&mut buffer)?;
             let input = buffer.trim();
-            if !re.is_match(&input) {
+            if !re.is_match(input) {
                 println!("invalid input: {}", input);
                 continue;
             }
@@ -61,7 +61,7 @@ impl Player for RandomPlayer {
 
 impl Player for AIPlayer {
     fn next_move(&self, board: &BitBoard) -> io::Result<u64> {
-        Ok(self.search(board))
+        Ok(self.search(board).pos)
     }
 }
 
@@ -84,7 +84,7 @@ impl fmt::Display for GameContext {
         writeln!(f, "  abcdefgh")?;
         let mut pos = 0x8000_0000_0000_0000;
         let (black, white);
-        if self.turns % 2 == 0 {
+        if self.turns.is_multiple_of(2) {
             (black, white) = self.board.bits;
         } else {
             (white, black) = self.board.bits;

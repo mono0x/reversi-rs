@@ -51,11 +51,27 @@ fn bench_search(c: &mut Criterion) {
             })
         });
     }
-    // Exercise the actual game player's depth selection as well.
+    let mut samples = 0u64;
+    let mut depth = 0u64;
+    let mut nodes = 0u64;
+    group.sample_size(10);
     group.bench_function("opening_default", |b| {
-        b.iter(|| player.search(black_box(&positions[0].1)))
+        b.iter(|| {
+            let report = player.search(black_box(&positions[0].1));
+            samples += 1;
+            depth += u64::from(report.completed_depth.unwrap_or_default());
+            nodes += report.nodes;
+            report.pos
+        })
     });
     group.finish();
+    if samples > 0 {
+        eprintln!(
+            "opening_default: mean completed depth {:.1}, mean nodes {:.0} per search",
+            depth as f64 / samples as f64,
+            nodes as f64 / samples as f64,
+        );
+    }
 }
 
 criterion_group!(benches, bench_search);

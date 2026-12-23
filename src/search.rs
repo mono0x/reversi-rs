@@ -1,5 +1,6 @@
 use crate::bitboard::BitBoard;
 use rand::seq::SliceRandom;
+use std::time::{Duration, Instant};
 
 #[rustfmt::skip]
 const WEIGHT: [i32; 64] = [
@@ -141,20 +142,162 @@ pub(crate) enum SearchMode {
 
 pub(crate) struct AIPlayer {}
 
+const MOVE_TIME: Duration = Duration::from_secs(3);
+const ENDGAME_FALLBACK_DEPTH: u32 = 9;
+
+#[derive(Default)]
+pub(crate) struct SearchReport {
+    pub(crate) pos: u64,
+    #[allow(dead_code)]
+    pub(crate) completed_depth: Option<u32>,
+    #[allow(dead_code)]
+    pub(crate) nodes: u64,
+}
+
 impl AIPlayer {
-    pub(crate) fn search(&self, board: &BitBoard) -> u64 {
-        let (depth, mode) = self.parameters(board);
-        self.search_with_depth(board, depth, mode).0
+    pub(crate) fn search(&self, board: &BitBoard) -> SearchReport {
+        self.search_until(board, Instant::now() + MOVE_TIME)
+    }
+
+    fn search_until(&self, board: &BitBoard, deadline: Instant) -> SearchReport {
+        let mut moves = board.legal_moves_vec();
+        if moves.len() < 2 {
+            return SearchReport {
+                pos: moves.first().copied().unwrap_or(0),
+                ..SearchReport::default()
+            };
+        }
+        moves.shuffle(&mut rand::thread_rng());
+
+        let empties = (board.bits.0 | board.bits.1).count_zeros();
+        let mode = match empties {
+            0..=16 => SearchMode::Exact,
+            17..=18 => SearchMode::Wdl,
+            _ => SearchMode::Midgame,
+        };
+        let max_depth = if mode == SearchMode::Midgame {
+            2 * empties
+        } else {
+            (2 * empties).min(ENDGAME_FALLBACK_DEPTH)
+        };
+        let mut search = Search::new(mode.table_bits(empties, TABLE_MAX_BITS), Some(deadline));
+        search.iterative_deepening(board, &mut moves, max_depth, mode)
     }
 
     // Depth counts plies after the root move, matching the game player's search.
     // Wdl and Exact always search to the end of the game and ignore it.
+    #[allow(dead_code)]
     pub(crate) fn search_with_depth(
         &self,
         board: &BitBoard,
         depth: u32,
         mode: SearchMode,
     ) -> (u64, i32) {
+        let mut moves = board.legal_moves_vec();
+        moves.shuffle(&mut rand::thread_rng());
+        let empties = (board.bits.0 | board.bits.1).count_zeros();
+        Search::new(mode.table_bits(empties, depth.saturating_add(3)), None)
+            .root(board, &moves, depth, mode)
+            .expect("search without a deadline cannot time out")
+    }
+}
+
+impl SearchMode {
+    fn table_bits(self, empties: u32, midgame_bits: u32) -> u32 {
+        // Larger tables cost more to initialize than they save on easy positions.
+        match self {
+            Self::Midgame => midgame_bits,
+            _ => empties.saturating_sub(4),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TimedOut;
+
+type SearchResult<T> = Result<T, TimedOut>;
+
+const TIME_CHECK_INTERVAL: u64 = 1024;
+
+struct Search {
+    table: Table,
+    deadline: Option<Instant>,
+    nodes: u64,
+    #[cfg(test)]
+    node_limit: u64,
+}
+
+impl Search {
+    fn new(table_bits: u32, deadline: Option<Instant>) -> Self {
+        Self {
+            table: Table::new(table_bits),
+            deadline,
+            nodes: 0,
+            #[cfg(test)]
+            node_limit: u64::MAX,
+        }
+    }
+
+    fn check_deadline(&self) -> SearchResult<()> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(TimedOut);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn visit(&mut self) -> SearchResult<()> {
+        #[cfg(test)]
+        if self.nodes == self.node_limit {
+            return Err(TimedOut);
+        }
+        self.nodes += 1;
+        if self.nodes.is_multiple_of(TIME_CHECK_INTERVAL) {
+            self.check_deadline()?;
+        }
+        Ok(())
+    }
+
+    fn iterative_deepening(
+        &mut self,
+        board: &BitBoard,
+        moves: &mut [u64],
+        max_depth: u32,
+        mode: SearchMode,
+    ) -> SearchReport {
+        let mut completed_depth = None;
+        for depth in 0..=max_depth {
+            let Ok((best, _)) = self.root(board, moves, depth, SearchMode::Midgame) else {
+                break;
+            };
+            let index = moves.iter().position(|&pos| pos == best).unwrap();
+            moves.swap(0, index);
+            completed_depth = Some(depth);
+        }
+        let mut pos = moves[0];
+        if completed_depth == Some(max_depth) && mode != SearchMode::Midgame {
+            if let Ok((best, _)) = self.root(board, moves, 0, mode) {
+                pos = best;
+            }
+        }
+        SearchReport {
+            pos,
+            completed_depth,
+            nodes: self.nodes,
+        }
+    }
+
+    fn root(
+        &mut self,
+        board: &BitBoard,
+        moves: &[u64],
+        depth: u32,
+        mode: SearchMode,
+    ) -> SearchResult<(u64, i32)> {
+        self.check_deadline()?;
         // A narrow window proves the outcome without resolving the final margin.
         let (mut alpha, beta) = if mode == SearchMode::Wdl {
             (-1, 1)
@@ -168,57 +311,41 @@ impl AIPlayer {
                 score
             }
         };
-        // Larger tables cost more to initialize than they save on easy positions.
-        let mut table = Table::new(if mode == SearchMode::Midgame {
-            depth + 3
-        } else {
-            (board.bits.0 | board.bits.1)
-                .count_zeros()
-                .saturating_sub(4)
-        });
         let mut search = |board: &BitBoard, depth, alpha, beta| {
             if mode == SearchMode::Midgame {
-                negamax(&mut table, board, false, depth, alpha, beta)
+                negamax(self, board, false, depth, alpha, beta)
             } else {
-                solve(&mut table, board, false, alpha, beta)
+                solve(self, board, false, alpha, beta)
             }
         };
-        let mut moves = board.legal_moves_vec();
-        if moves.is_empty() {
-            return (
-                0,
-                outcome(search(board, depth.saturating_add(1), alpha, beta)),
-            );
-        }
-        moves.shuffle(&mut rand::thread_rng());
-        let mut best = -i32::MAX;
-        let mut best_pos = moves[0];
-        for (index, &pos) in moves.iter().enumerate() {
-            let child = board.do_move(pos);
-            let score = principal_variation(index == 0, alpha, beta, |alpha, beta| {
-                search(&child, depth, alpha, beta)
-            });
-            if score > best {
-                best = score;
-                best_pos = pos;
+        let (best_pos, best) = if let Some(&first) = moves.first() {
+            let mut best = -i32::MAX;
+            let mut best_pos = first;
+            for (index, &pos) in moves.iter().enumerate() {
+                let child = board.do_move(pos);
+                let score = principal_variation(index == 0, alpha, beta, |alpha, beta| {
+                    search(&child, depth, alpha, beta)
+                })?;
+                if score > best {
+                    best = score;
+                    best_pos = pos;
+                }
+                alpha = alpha.max(score);
+                if alpha >= beta {
+                    break;
+                }
             }
-            alpha = alpha.max(score);
-            if alpha >= beta {
-                break;
-            }
-        }
-        (best_pos, outcome(best))
-    }
-
-    fn parameters(&self, board: &BitBoard) -> (u32, SearchMode) {
-        match (board.bits.0 | board.bits.1).count_zeros() {
-            0..=16 => (u32::MAX, SearchMode::Exact),
-            17..=18 => (u32::MAX, SearchMode::Wdl),
-            _ => (9, SearchMode::Midgame),
-        }
+            (best_pos, best)
+        } else {
+            (0, search(board, depth.saturating_add(1), alpha, beta)?)
+        };
+        self.check_deadline()?;
+        Ok((best_pos, outcome(best)))
     }
 }
 
+const TABLE_MAX_BITS: u32 = 18;
+const ENDGAME_DEPTH: u32 = 0;
 // Smaller subtrees are cheaper to search again than to look up.
 const TABLE_MIN_DEPTH: u32 = 3;
 const TABLE_MIN_EMPTIES: u32 = 8;
@@ -251,7 +378,7 @@ struct Table {
 
 impl Table {
     fn new(bits: u32) -> Self {
-        let bits = bits.clamp(1, 18);
+        let bits = bits.clamp(1, TABLE_MAX_BITS);
         let empty = Entry {
             board: BitBoard { bits: (0, 0) },
             best: 0,
@@ -296,15 +423,15 @@ fn principal_variation(
     first: bool,
     alpha: i32,
     beta: i32,
-    mut search: impl FnMut(i32, i32) -> i32,
-) -> i32 {
+    mut search: impl FnMut(i32, i32) -> SearchResult<i32>,
+) -> SearchResult<i32> {
     if !first && beta - 1 > alpha {
-        let score = -search(-alpha - 1, -alpha);
+        let score = -search(-alpha - 1, -alpha)?;
         if score <= alpha || score >= beta {
-            return score;
+            return Ok(score);
         }
     }
-    -search(-beta, -alpha)
+    Ok(-search(-beta, -alpha)?)
 }
 
 // Visit children in descending priority, returning the best score and its move.
@@ -312,14 +439,14 @@ fn search_children(
     children: &mut [(i32, u64, BitBoard)],
     mut alpha: i32,
     beta: i32,
-    mut search: impl FnMut(&BitBoard, i32, i32) -> i32,
-) -> (i32, u64) {
+    mut search: impl FnMut(&BitBoard, i32, i32) -> SearchResult<i32>,
+) -> SearchResult<(i32, u64)> {
     children.sort_unstable_by_key(|child| std::cmp::Reverse(child.0));
     let mut best = (-i32::MAX, 0);
     for (index, (_, pos, child)) in children.iter().enumerate() {
         let score = principal_variation(index == 0, alpha, beta, |alpha, beta| {
             search(child, alpha, beta)
-        });
+        })?;
         if score > best.0 {
             best = (score, *pos);
         }
@@ -328,26 +455,34 @@ fn search_children(
         }
         alpha = alpha.max(score);
     }
-    best
+    Ok(best)
 }
 
 fn negamax(
-    table: &mut Table,
+    search: &mut Search,
     board: &BitBoard,
     passed: bool,
     depth: u32,
     alpha: i32,
     beta: i32,
-) -> i32 {
+) -> SearchResult<i32> {
+    search.visit()?;
     if depth == 0 {
-        return evaluate(board);
+        return Ok(evaluate(board));
     }
     let mut moves = board.legal_moves();
     if moves == 0 {
         if passed {
-            return evaluate(board);
+            return Ok(evaluate(board));
         }
-        return -negamax(table, &board.swapped(), true, depth - 1, -beta, -alpha);
+        return Ok(-negamax(
+            search,
+            &board.swapped(),
+            true,
+            depth - 1,
+            -beta,
+            -alpha,
+        )?);
     }
 
     if depth == 1 {
@@ -355,22 +490,22 @@ fn negamax(
         while moves != 0 {
             let score = -evaluate(&board.do_move(take_move(&mut moves)));
             if score >= beta {
-                return score;
+                return Ok(score);
             }
             best = best.max(score);
         }
-        return best;
+        return Ok(best);
     }
 
     let mut hint = 0;
     if depth >= TABLE_MIN_DEPTH {
-        if let Some(entry) = table.get(board) {
+        if let Some(entry) = search.table.get(board) {
             if entry.depth == depth {
                 if entry.lower >= beta || entry.lower == entry.upper {
-                    return entry.lower;
+                    return Ok(entry.lower);
                 }
                 if entry.upper <= alpha {
-                    return entry.upper;
+                    return Ok(entry.upper);
                 }
             }
             hint = entry.best;
@@ -392,37 +527,46 @@ fn negamax(
     }
     let (score, best) =
         search_children(&mut children[..count], alpha, beta, |child, alpha, beta| {
-            negamax(table, child, false, depth - 1, alpha, beta)
-        });
+            negamax(search, child, false, depth - 1, alpha, beta)
+        })?;
     if depth >= TABLE_MIN_DEPTH {
-        table.put(board, depth, best, score, alpha, beta);
+        search.table.put(board, depth, best, score, alpha, beta);
     }
-    score
+    Ok(score)
 }
 
 // Search to the end of the game and score the final disc difference.
-fn solve(table: &mut Table, board: &BitBoard, passed: bool, alpha: i32, beta: i32) -> i32 {
+fn solve(
+    search: &mut Search,
+    board: &BitBoard,
+    passed: bool,
+    alpha: i32,
+    beta: i32,
+) -> SearchResult<i32> {
     let blank = !(board.bits.0 | board.bits.1);
     let empties = blank.count_ones();
     if empties < SORT_MIN_EMPTIES {
-        return solve_last(board, blank, passed, alpha, beta);
+        return solve_last(search, board, blank, passed, alpha, beta);
     }
+    search.visit()?;
     let mut moves = board.legal_moves();
     if moves == 0 {
         if passed {
-            return disc_difference(board);
+            return Ok(disc_difference(board));
         }
-        return -solve(table, &board.swapped(), true, -beta, -alpha);
+        return Ok(-solve(search, &board.swapped(), true, -beta, -alpha)?);
     }
 
     let mut hint = 0;
     if empties >= TABLE_MIN_EMPTIES {
-        if let Some(entry) = table.get(board) {
-            if entry.lower >= beta || entry.lower == entry.upper {
-                return entry.lower;
-            }
-            if entry.upper <= alpha {
-                return entry.upper;
+        if let Some(entry) = search.table.get(board) {
+            if entry.depth == ENDGAME_DEPTH {
+                if entry.lower >= beta || entry.lower == entry.upper {
+                    return Ok(entry.lower);
+                }
+                if entry.upper <= alpha {
+                    return Ok(entry.upper);
+                }
             }
             hint = entry.best;
         }
@@ -445,26 +589,36 @@ fn solve(table: &mut Table, board: &BitBoard, passed: bool, alpha: i32, beta: i3
     }
     let (score, best) =
         search_children(&mut children[..count], alpha, beta, |child, alpha, beta| {
-            solve(table, child, false, alpha, beta)
-        });
+            solve(search, child, false, alpha, beta)
+        })?;
     if empties >= TABLE_MIN_EMPTIES {
-        table.put(board, 0, best, score, alpha, beta);
+        search
+            .table
+            .put(board, ENDGAME_DEPTH, best, score, alpha, beta);
     }
-    score
+    Ok(score)
 }
 
 // With few blanks, trying each one is cheaper than generating the legal moves.
-fn solve_last(board: &BitBoard, blank: u64, passed: bool, mut alpha: i32, beta: i32) -> i32 {
+fn solve_last(
+    search: &mut Search,
+    board: &BitBoard,
+    blank: u64,
+    passed: bool,
+    mut alpha: i32,
+    beta: i32,
+) -> SearchResult<i32> {
+    search.visit()?;
     if blank.is_power_of_two() {
         let flips = board.flips(blank).count_ones() as i32;
         if flips != 0 {
-            return disc_difference(board) + 2 * flips + 1;
+            return Ok(disc_difference(board) + 2 * flips + 1);
         }
         let flips = board.swapped().flips(blank).count_ones() as i32;
         if flips != 0 {
-            return disc_difference(board) - 2 * flips - 1;
+            return Ok(disc_difference(board) - 2 * flips - 1);
         }
-        return disc_difference(board);
+        return Ok(disc_difference(board));
     }
 
     // Playing into a region with an odd number of blanks tends to win its last move.
@@ -483,21 +637,28 @@ fn solve_last(board: &BitBoard, blank: u64, passed: bool, mut alpha: i32, beta: 
                 continue;
             }
             let child = board.apply(pos, flips);
-            let score = -solve_last(&child, blank ^ pos, false, -beta, -alpha);
+            let score = -solve_last(search, &child, blank ^ pos, false, -beta, -alpha)?;
             if score >= beta {
-                return score;
+                return Ok(score);
             }
             best = best.max(score);
             alpha = alpha.max(score);
         }
     }
     if best != -i32::MAX {
-        return best;
+        return Ok(best);
     }
     if passed {
-        return disc_difference(board);
+        return Ok(disc_difference(board));
     }
-    -solve_last(&board.swapped(), blank, true, -beta, -alpha)
+    Ok(-solve_last(
+        search,
+        &board.swapped(),
+        blank,
+        true,
+        -beta,
+        -alpha,
+    )?)
 }
 
 fn disc_difference(board: &BitBoard) -> i32 {
@@ -596,8 +757,39 @@ mod tests {
     }
 
     #[test]
+    fn chooses_a_legal_move_when_the_budget_has_expired() {
+        use super::AIPlayer;
+        use crate::bitboard::BitBoard;
+        use std::time::Instant;
+
+        let board = BitBoard::new();
+        let report = AIPlayer {}.search_until(&board, Instant::now());
+        assert!(board.legal_moves_vec().contains(&report.pos));
+        assert_eq!(report.completed_depth, None);
+        assert_eq!(report.nodes, 0);
+    }
+
+    #[test]
+    fn timeout_keeps_the_best_move_from_the_last_completed_depth() {
+        use super::{Search, SearchMode};
+        use crate::bitboard::BitBoard;
+
+        let pos = |x: u32, y: u32| 1u64 << (63 - 8 * y - x);
+
+        let board = BitBoard::new().do_move(pos(3, 2));
+        let mut moves = [pos(4, 2), pos(2, 4), pos(2, 2)];
+        let mut search = Search::new(7, None);
+        // Finish depth zero, then search one reply at depth one.
+        search.node_limit = moves.len() as u64 + 1;
+        let report = search.iterative_deepening(&board, &mut moves, 2, SearchMode::Midgame);
+        assert_eq!(report.nodes, search.node_limit);
+        assert_eq!(report.completed_depth, Some(0));
+        assert_eq!(report.pos, pos(2, 2));
+    }
+
+    #[test]
     fn search_matches_minimax() {
-        use super::{disc_difference, evaluate, negamax, AIPlayer, SearchMode, Table};
+        use super::{disc_difference, evaluate, negamax, AIPlayer, Search, SearchMode};
         use crate::bitboard::BitBoard;
         use rand::{rngs::StdRng, Rng, SeedableRng};
 
@@ -678,7 +870,9 @@ mod tests {
                             (exact - 2, exact - 1),
                             (exact + 1, exact + 2),
                         ] {
-                            let result = negamax(&mut Table::new(7), &board, false, 4, alpha, beta);
+                            let result =
+                                negamax(&mut Search::new(7, None), &board, false, 4, alpha, beta)
+                                    .unwrap();
                             if exact <= alpha {
                                 assert!(result <= alpha);
                             } else if exact >= beta {
@@ -703,7 +897,7 @@ mod tests {
     // Deep enough to exercise the transposition table and the sorted endgame search.
     #[test]
     fn deep_search_matches_alpha_beta() {
-        use super::{disc_difference, evaluate, AIPlayer, SearchMode};
+        use super::{disc_difference, evaluate, AIPlayer, Search, SearchMode};
         use crate::bitboard::BitBoard;
         use rand::{rngs::StdRng, Rng, SeedableRng};
 
@@ -747,8 +941,10 @@ mod tests {
                     let (_, score) = player.search_with_depth(&board, depth, SearchMode::Midgame);
                     assert_eq!(score, expected, "board={board:?}");
                 } else {
-                    let (pos, score) =
-                        player.search_with_depth(&board, u32::MAX, SearchMode::Exact);
+                    let moves = board.legal_moves_vec();
+                    let mut search = Search::new(8, None);
+                    search.root(&board, &moves, 5, SearchMode::Midgame).unwrap();
+                    let (pos, score) = search.root(&board, &moves, 0, SearchMode::Exact).unwrap();
                     assert_eq!(score, expected, "board={board:?}");
                     if pos != 0 {
                         let child = board.do_move(pos);
