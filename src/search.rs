@@ -168,11 +168,19 @@ impl AIPlayer {
                 score
             }
         };
-        let search = |board: &BitBoard, depth, alpha, beta| {
+        // Larger tables cost more to initialize than they save on easy positions.
+        let mut table = Table::new(if mode == SearchMode::Midgame {
+            depth + 3
+        } else {
+            (board.bits.0 | board.bits.1)
+                .count_zeros()
+                .saturating_sub(4)
+        });
+        let mut search = |board: &BitBoard, depth, alpha, beta| {
             if mode == SearchMode::Midgame {
-                negamax(board, false, depth, alpha, beta)
+                negamax(&mut table, board, false, depth, alpha, beta)
             } else {
-                solve(board, false, alpha, beta)
+                solve(&mut table, board, false, alpha, beta)
             }
         };
         let mut moves = board.legal_moves_vec();
@@ -211,6 +219,9 @@ impl AIPlayer {
     }
 }
 
+// Smaller subtrees are cheaper to search again than to look up.
+const TABLE_MIN_DEPTH: u32 = 3;
+const TABLE_MIN_EMPTIES: u32 = 8;
 // Below this, sorting by mobility costs more than the nodes it saves.
 const SORT_MIN_EMPTIES: u32 = 7;
 
@@ -222,6 +233,62 @@ const QUADRANTS: [u64; 4] = [
     0x0000_0000_f0f0_f0f0,
     0x0000_0000_0f0f_0f0f,
 ];
+
+#[derive(Clone, Copy)]
+struct Entry {
+    board: BitBoard,
+    best: u64,
+    depth: u32,
+    lower: i32,
+    upper: i32,
+}
+
+// Transposition table that lives for one search and always replaces on collision.
+struct Table {
+    entries: Vec<Entry>,
+    shift: u32,
+}
+
+impl Table {
+    fn new(bits: u32) -> Self {
+        let bits = bits.clamp(1, 18);
+        let empty = Entry {
+            board: BitBoard { bits: (0, 0) },
+            best: 0,
+            depth: 0,
+            lower: -i32::MAX,
+            upper: i32::MAX,
+        };
+        Self {
+            entries: vec![empty; 1 << bits],
+            shift: 64 - bits,
+        }
+    }
+
+    fn index(&self, board: &BitBoard) -> usize {
+        let hash = (board.bits.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ board.bits.1.rotate_left(32))
+        .wrapping_mul(0xd6e8_feb8_6659_fd93);
+        (hash >> self.shift) as usize
+    }
+
+    fn get(&self, board: &BitBoard) -> Option<Entry> {
+        let entry = self.entries[self.index(board)];
+        (entry.board == *board).then_some(entry)
+    }
+
+    // The scores are fail-soft, so a score outside the window is still a bound.
+    fn put(&mut self, board: &BitBoard, depth: u32, best: u64, score: i32, alpha: i32, beta: i32) {
+        let index = self.index(board);
+        self.entries[index] = Entry {
+            board: *board,
+            best,
+            depth,
+            lower: if score > alpha { score } else { -i32::MAX },
+            upper: if score < beta { score } else { i32::MAX },
+        };
+    }
+}
 
 // Search the first move with the full window and only prove that the others are no better.
 #[inline]
@@ -240,20 +307,22 @@ fn principal_variation(
     -search(-beta, -alpha)
 }
 
-// Visit children in descending priority, returning the best score.
+// Visit children in descending priority, returning the best score and its move.
 fn search_children(
-    children: &mut [(i32, BitBoard)],
+    children: &mut [(i32, u64, BitBoard)],
     mut alpha: i32,
     beta: i32,
     mut search: impl FnMut(&BitBoard, i32, i32) -> i32,
-) -> i32 {
+) -> (i32, u64) {
     children.sort_unstable_by_key(|child| std::cmp::Reverse(child.0));
-    let mut best = -i32::MAX;
-    for (index, (_, child)) in children.iter().enumerate() {
+    let mut best = (-i32::MAX, 0);
+    for (index, (_, pos, child)) in children.iter().enumerate() {
         let score = principal_variation(index == 0, alpha, beta, |alpha, beta| {
             search(child, alpha, beta)
         });
-        best = best.max(score);
+        if score > best.0 {
+            best = (score, *pos);
+        }
         if score >= beta {
             break;
         }
@@ -262,7 +331,14 @@ fn search_children(
     best
 }
 
-fn negamax(board: &BitBoard, passed: bool, depth: u32, alpha: i32, beta: i32) -> i32 {
+fn negamax(
+    table: &mut Table,
+    board: &BitBoard,
+    passed: bool,
+    depth: u32,
+    alpha: i32,
+    beta: i32,
+) -> i32 {
     if depth == 0 {
         return evaluate(board);
     }
@@ -271,7 +347,7 @@ fn negamax(board: &BitBoard, passed: bool, depth: u32, alpha: i32, beta: i32) ->
         if passed {
             return evaluate(board);
         }
-        return -negamax(&board.swapped(), true, depth - 1, -beta, -alpha);
+        return -negamax(table, &board.swapped(), true, depth - 1, -beta, -alpha);
     }
 
     if depth == 1 {
@@ -286,22 +362,46 @@ fn negamax(board: &BitBoard, passed: bool, depth: u32, alpha: i32, beta: i32) ->
         return best;
     }
 
-    let mut children = [(0, *board); 64];
-    let mut count = 0;
-    while moves != 0 {
-        let child = board.do_move(take_move(&mut moves));
-        let priority = -evaluate(&child);
-        children[count] = (priority, child);
-        count += 1;
+    let mut hint = 0;
+    if depth >= TABLE_MIN_DEPTH {
+        if let Some(entry) = table.get(board) {
+            if entry.depth == depth {
+                if entry.lower >= beta || entry.lower == entry.upper {
+                    return entry.lower;
+                }
+                if entry.upper <= alpha {
+                    return entry.upper;
+                }
+            }
+            hint = entry.best;
+        }
     }
 
-    search_children(&mut children[..count], alpha, beta, |child, alpha, beta| {
-        negamax(child, false, depth - 1, alpha, beta)
-    })
+    let mut children = [(0, 0, *board); 64];
+    let mut count = 0;
+    while moves != 0 {
+        let pos = take_move(&mut moves);
+        let child = board.do_move(pos);
+        let priority = if pos == hint {
+            i32::MAX
+        } else {
+            -evaluate(&child)
+        };
+        children[count] = (priority, pos, child);
+        count += 1;
+    }
+    let (score, best) =
+        search_children(&mut children[..count], alpha, beta, |child, alpha, beta| {
+            negamax(table, child, false, depth - 1, alpha, beta)
+        });
+    if depth >= TABLE_MIN_DEPTH {
+        table.put(board, depth, best, score, alpha, beta);
+    }
+    score
 }
 
 // Search to the end of the game and score the final disc difference.
-fn solve(board: &BitBoard, passed: bool, alpha: i32, beta: i32) -> i32 {
+fn solve(table: &mut Table, board: &BitBoard, passed: bool, alpha: i32, beta: i32) -> i32 {
     let blank = !(board.bits.0 | board.bits.1);
     let empties = blank.count_ones();
     if empties < SORT_MIN_EMPTIES {
@@ -312,23 +412,45 @@ fn solve(board: &BitBoard, passed: bool, alpha: i32, beta: i32) -> i32 {
         if passed {
             return disc_difference(board);
         }
-        return -solve(&board.swapped(), true, -beta, -alpha);
+        return -solve(table, &board.swapped(), true, -beta, -alpha);
     }
 
-    let mut children = [(0, *board); 64];
+    let mut hint = 0;
+    if empties >= TABLE_MIN_EMPTIES {
+        if let Some(entry) = table.get(board) {
+            if entry.lower >= beta || entry.lower == entry.upper {
+                return entry.lower;
+            }
+            if entry.upper <= alpha {
+                return entry.upper;
+            }
+            hint = entry.best;
+        }
+    }
+
+    let mut children = [(0, 0, *board); 64];
     let mut count = 0;
     while moves != 0 {
-        let child = board.do_move(take_move(&mut moves));
-        // Limit the opponent's replies, counting corners twice.
-        let replies = child.legal_moves();
-        let priority = -((replies.count_ones() + (replies & CORNERS).count_ones()) as i32);
-        children[count] = (priority, child);
+        let pos = take_move(&mut moves);
+        let child = board.do_move(pos);
+        let priority = if pos == hint {
+            i32::MAX
+        } else {
+            // Limit the opponent's replies, counting corners twice.
+            let replies = child.legal_moves();
+            -((replies.count_ones() + (replies & CORNERS).count_ones()) as i32)
+        };
+        children[count] = (priority, pos, child);
         count += 1;
     }
-
-    search_children(&mut children[..count], alpha, beta, |child, alpha, beta| {
-        solve(child, false, alpha, beta)
-    })
+    let (score, best) =
+        search_children(&mut children[..count], alpha, beta, |child, alpha, beta| {
+            solve(table, child, false, alpha, beta)
+        });
+    if empties >= TABLE_MIN_EMPTIES {
+        table.put(board, 0, best, score, alpha, beta);
+    }
+    score
 }
 
 // With few blanks, trying each one is cheaper than generating the legal moves.
@@ -475,7 +597,7 @@ mod tests {
 
     #[test]
     fn search_matches_minimax() {
-        use super::{disc_difference, evaluate, negamax, AIPlayer, SearchMode};
+        use super::{disc_difference, evaluate, negamax, AIPlayer, SearchMode, Table};
         use crate::bitboard::BitBoard;
         use rand::{rngs::StdRng, Rng, SeedableRng};
 
@@ -556,7 +678,7 @@ mod tests {
                             (exact - 2, exact - 1),
                             (exact + 1, exact + 2),
                         ] {
-                            let result = negamax(&board, false, 4, alpha, beta);
+                            let result = negamax(&mut Table::new(7), &board, false, 4, alpha, beta);
                             if exact <= alpha {
                                 assert!(result <= alpha);
                             } else if exact >= beta {
@@ -578,7 +700,7 @@ mod tests {
         assert!(outcomes.into_iter().all(|seen| seen));
     }
 
-    // Deep enough to exercise move ordering and the sorted endgame search.
+    // Deep enough to exercise the transposition table and the sorted endgame search.
     #[test]
     fn deep_search_matches_alpha_beta() {
         use super::{disc_difference, evaluate, AIPlayer, SearchMode};
