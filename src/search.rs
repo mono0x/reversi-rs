@@ -13,33 +13,9 @@ const WEIGHT: [i32; 64] = [
     120, -20,  20,   5,   5,  20, -20, 120,
 ];
 
-const WEIGHT_MASKS: [(i32, u64); 8] = {
-    let mut groups = [
-        (-40, 0),
-        (-20, 0),
-        (-5, 0),
-        (3, 0),
-        (5, 0),
-        (15, 0),
-        (20, 0),
-        (120, 0),
-    ];
-    let mut group = 0;
-    while group < groups.len() {
-        let mut index = 0;
-        while index < WEIGHT.len() {
-            if WEIGHT[index] == groups[group].0 {
-                groups[group].1 |= 0x8000_0000_0000_0000 >> index;
-            }
-            index += 1;
-        }
-        group += 1;
-    }
-    groups
-};
-
 const STABLE_WEIGHT: i32 = 120;
 
+// Horizontal patterns first, then the vertical ones.
 const STABLE_PATTERNS: [u64; 8] = [
     //   abcdefgh
     // 1 11100000 => e0
@@ -122,6 +98,39 @@ const STABLE_PATTERNS: [u64; 8] = [
     // 8 00000001 => 01
     0x0000_0000_0001_0101,
 ];
+
+// Score of each row pattern, including the stable patterns that fit in the row.
+static ROW_SCORES: [[i32; 256]; 8] = {
+    let mut scores = [[0; 256]; 8];
+    let mut row = 0;
+    while row < 8 {
+        let shift = 56 - 8 * row;
+        let mut discs = 0;
+        while discs < 256 {
+            let mut score = 0;
+            let mut column = 0;
+            while column < 8 {
+                if discs & (0x80 >> column) != 0 {
+                    score += WEIGHT[row * 8 + column];
+                }
+                column += 1;
+            }
+            let mut index = 0;
+            while index < STABLE_PATTERNS.len() {
+                let pattern = STABLE_PATTERNS[index];
+                let in_row = pattern & (0xff << shift) == pattern;
+                if in_row && ((discs as u64) << shift) & pattern == pattern {
+                    score += STABLE_WEIGHT;
+                }
+                index += 1;
+            }
+            scores[row][discs] = score;
+            discs += 1;
+        }
+        row += 1;
+    }
+    scores
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SearchMode {
@@ -262,10 +271,9 @@ impl AIPlayer {
     }
 
     fn evaluate(&self, board: &BitBoard, endgame: bool) -> i32 {
-        let black = board.bits.0.count_ones() as i32;
-        let white = board.bits.1.count_ones() as i32;
+        let (black, white) = board.bits;
         if endgame {
-            return black - white;
+            return black.count_ones() as i32 - white.count_ones() as i32;
         }
         if black == 0 {
             return -i32::MAX;
@@ -274,17 +282,13 @@ impl AIPlayer {
             return i32::MAX;
         }
         let mut score = 0;
-        for (weight, mask) in WEIGHT_MASKS {
-            score += weight
-                * ((board.bits.0 & mask).count_ones() as i32
-                    - (board.bits.1 & mask).count_ones() as i32);
+        for (row, scores) in ROW_SCORES.iter().enumerate() {
+            let shift = 56 - 8 * row;
+            score += scores[(black >> shift) as u8 as usize] - scores[(white >> shift) as u8 as usize];
         }
-        for pattern in STABLE_PATTERNS {
-            if board.bits.0 & pattern == pattern {
-                score += STABLE_WEIGHT;
-            } else if board.bits.1 & pattern == pattern {
-                score -= STABLE_WEIGHT;
-            }
+        for pattern in &STABLE_PATTERNS[4..] {
+            score += STABLE_WEIGHT
+                * ((black & pattern == *pattern) as i32 - (white & pattern == *pattern) as i32);
         }
         score
     }
