@@ -75,9 +75,16 @@ impl BitBoard {
     }
 
     pub fn do_move(&self, pos: u64) -> Self {
-        assert_eq!(pos.count_ones(), 1);
+        assert!(pos.is_power_of_two());
         assert_eq!((self.bits.0 | self.bits.1) & pos, 0);
+        let flips = self.flips(pos);
+        assert_ne!(flips, 0);
+        self.apply(pos, flips)
+    }
 
+    // Returns zero when the empty square `pos` is not a legal move.
+    #[inline]
+    pub(crate) fn flips(&self, pos: u64) -> u64 {
         #[inline]
         const fn flip_bits_dir(black: u64, white: u64, pos: u64, shift: u32, mask: u64) -> u64 {
             let mask = white & mask; // apply mask to prevent overflow by edge of board
@@ -97,38 +104,35 @@ impl BitBoard {
             left | right
         }
 
-        let mut flip = 0;
+        let mut flips = 0;
         for (shift, mask) in Self::SHIFT_AND_MASKS {
-            flip |= flip_bits_dir(self.bits.0, self.bits.1, pos, shift, mask);
+            flips |= flip_bits_dir(self.bits.0, self.bits.1, pos, shift, mask);
         }
-        assert_ne!(flip, 0);
-        let new_black = self.bits.0 ^ flip ^ pos;
-        let new_white = self.bits.1 ^ flip;
+        flips
+    }
 
+    #[inline]
+    pub(crate) fn apply(&self, pos: u64, flips: u64) -> Self {
         Self {
             // reverse black and white
-            bits: (new_white, new_black),
+            bits: (self.bits.1 ^ flips, self.bits.0 ^ flips ^ pos),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn swapped(&self) -> Self {
+        Self {
+            bits: (self.bits.1, self.bits.0),
         }
     }
 
     pub fn do_pass(&self) -> Self {
         assert_eq!(self.legal_moves(), 0);
-
-        Self {
-            // reverse black and white
-            bits: (self.bits.1, self.bits.0),
-        }
+        self.swapped()
     }
 
     pub fn game_over(&self) -> bool {
-        if self.legal_moves() != 0 {
-            return false;
-        }
-        Self {
-            bits: (self.bits.1, self.bits.0),
-        }
-        .legal_moves()
-            == 0
+        self.legal_moves() == 0 && self.swapped().legal_moves() == 0
     }
 
     //   abcdefgh
