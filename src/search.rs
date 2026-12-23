@@ -185,9 +185,11 @@ impl AIPlayer {
         moves.shuffle(&mut rand::thread_rng());
         let mut best = -i32::MAX;
         let mut best_pos = moves[0];
-        for pos in moves {
+        for (index, &pos) in moves.iter().enumerate() {
             let child = board.do_move(pos);
-            let score = -search(&child, depth, -beta, -alpha);
+            let score = principal_variation(index == 0, alpha, beta, |alpha, beta| {
+                search(&child, depth, alpha, beta)
+            });
             if score > best {
                 best = score;
                 best_pos = pos;
@@ -221,6 +223,23 @@ const QUADRANTS: [u64; 4] = [
     0x0000_0000_0f0f_0f0f,
 ];
 
+// Search the first move with the full window and only prove that the others are no better.
+#[inline]
+fn principal_variation(
+    first: bool,
+    alpha: i32,
+    beta: i32,
+    mut search: impl FnMut(i32, i32) -> i32,
+) -> i32 {
+    if !first && beta - 1 > alpha {
+        let score = -search(-alpha - 1, -alpha);
+        if score <= alpha || score >= beta {
+            return score;
+        }
+    }
+    -search(-beta, -alpha)
+}
+
 // Visit children in descending priority, returning the best score.
 fn search_children(
     children: &mut [(i32, BitBoard)],
@@ -230,8 +249,10 @@ fn search_children(
 ) -> i32 {
     children.sort_unstable_by_key(|child| std::cmp::Reverse(child.0));
     let mut best = -i32::MAX;
-    for (_, child) in children.iter() {
-        let score = -search(child, -beta, -alpha);
+    for (index, (_, child)) in children.iter().enumerate() {
+        let score = principal_variation(index == 0, alpha, beta, |alpha, beta| {
+            search(child, alpha, beta)
+        });
         best = best.max(score);
         if score >= beta {
             break;
