@@ -1,11 +1,11 @@
 // Extend by 1, 1, 2, 2 discs to cover six opponents with fewer dependent steps.
 macro_rules! adjacents {
-    ($start:expr, $mask:expr, $shift:ident, $n:expr) => {{
-        let mut run = $mask & $shift($start, $n);
-        run |= $mask & $shift(run, $n);
-        let pairs = $mask & $shift($mask, $n);
-        run |= pairs & $shift(run, 2 * $n);
-        run |= pairs & $shift(run, 2 * $n);
+    ($start:expr, $mask:expr, $shift:tt, $n:expr) => {{
+        let mut run = $mask & ($start $shift $n);
+        run |= $mask & (run $shift $n);
+        let pairs = $mask & ($mask $shift $n);
+        run |= pairs & (run $shift ($n + $n));
+        run |= pairs & (run $shift ($n + $n));
         run
     }};
 }
@@ -44,22 +44,52 @@ impl BitBoard {
         }
     }
 
+    #[inline(always)]
     pub fn legal_moves(&self) -> u64 {
         #[inline]
         const fn flip_bits_dir(black: u64, white: u64, shift: u32, mask: u64) -> u64 {
             let mask = white & mask; // apply mask to prevent overflow by edge of board
-            let l = adjacents!(black, mask, shift_l, shift);
-            let r = adjacents!(black, mask, shift_r, shift);
-            shift_l(l, shift) | shift_r(r, shift)
+            let l = adjacents!(black, mask, <<, shift);
+            let r = adjacents!(black, mask, >>, shift);
+            (l << shift) | (r >> shift)
         }
 
         let blank = !(self.bits.0 | self.bits.1);
+
+        #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+        if let Some(simd) = fearless_simd::Level::new().as_neon() {
+            return self.legal_moves_simd(simd) & blank;
+        }
+        #[cfg(all(feature = "simd", any(target_arch = "x86", target_arch = "x86_64")))]
+        if let Some(simd) = fearless_simd::Level::new().as_avx2() {
+            return self.legal_moves_simd(simd) & blank;
+        }
 
         let mut result = 0;
         for (shift, mask) in Self::SHIFT_AND_MASKS {
             result |= flip_bits_dir(self.bits.0, self.bits.1, shift, mask);
         }
         result & blank
+    }
+
+    #[cfg(all(
+        feature = "simd",
+        any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+    ))]
+    #[inline(always)]
+    fn legal_moves_simd(&self, simd: impl fearless_simd::Simd) -> u64 {
+        use fearless_simd::{prelude::*, u64x4};
+
+        simd.vectorize(|| {
+            let start = u64x4::splat(simd, self.bits.0);
+            let shifts = u64x4::simd_from(simd, Self::SHIFT_AND_MASKS.map(|(n, _)| u64::from(n)));
+            let mask =
+                u64x4::simd_from(simd, Self::SHIFT_AND_MASKS.map(|(_, mask)| mask)) & self.bits.1;
+            let left = adjacents!(start, mask, <<, shifts);
+            let right = adjacents!(start, mask, >>, shifts);
+            let moves = (left << shifts) | (right >> shifts);
+            moves[0] | moves[1] | moves[2] | moves[3]
+        })
     }
 
     pub fn legal_moves_vec(&self) -> Vec<u64> {
@@ -88,15 +118,15 @@ impl BitBoard {
         #[inline]
         const fn flip_bits_dir(black: u64, white: u64, pos: u64, shift: u32, mask: u64) -> u64 {
             let mask = white & mask; // apply mask to prevent overflow by edge of board
-            let left = adjacents!(pos, mask, shift_l, shift);
-            let right = adjacents!(pos, mask, shift_r, shift);
+            let left = adjacents!(pos, mask, <<, shift);
+            let right = adjacents!(pos, mask, >>, shift);
             // A run flips only when its far end is bounded by our own disc.
-            let left = if shift_l(left, shift) & black != 0 {
+            let left = if (left << shift) & black != 0 {
                 left
             } else {
                 0
             };
-            let right = if shift_r(right, shift) & black != 0 {
+            let right = if (right >> shift) & black != 0 {
                 right
             } else {
                 0
@@ -156,16 +186,6 @@ impl BitBoard {
         (7, Self::HORIZONTAL_MASK),
         (9, Self::HORIZONTAL_MASK),
     ];
-}
-
-#[inline]
-const fn shift_l(lhs: u64, rhs: u32) -> u64 {
-    lhs << rhs
-}
-
-#[inline]
-const fn shift_r(lhs: u64, rhs: u32) -> u64 {
-    lhs >> rhs
 }
 
 #[test]

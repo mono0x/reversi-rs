@@ -173,6 +173,9 @@ fn main() -> io::Result<()> {
             ))
         }
     };
+    #[cfg(feature = "simd")]
+    let _ = fearless_simd::Level::new();
+
     let mut game = Game::new(player(black)?, player(white)?);
     game.play()?;
     Ok(())
